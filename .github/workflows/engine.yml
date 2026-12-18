@@ -1,1 +1,158 @@
+name: V75 Sentinel engine
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: v75-engine
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Write the engine
+        run: |
+          cat > engine.mjs <<'ENGINE'
+          const BASE = (process.env.BASE44_APP_URL || "").replace(/\/$/, "");
+          const SECRET = process.env.ENGINE_SECRET || "";
+          const SYMBOL = process.env.DERIV_SYMBOL || "R_75";
+          const RUN_MS = Number(process.env.RUN_MS || 540000);
+          const DERIV_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089";
+          const SYNC_MS = 5000;
+
+          if (!BASE || !SECRET) {
+            console.error("Add BASE44_APP_URL and ENGINE_SECRET to the repository secrets.");
+            process.exit(1);
+          }
+
+          let alerts = [];
+          let last = null;
+          let prev = null;
+          let ws = null;
+          let backoff = 1000;
+          let connected = false;
+          let lastTickAt = 0;
+
+          const log = (...parts) => console.log(new Date().toISOString(), parts.map(String).join(" "));
+
+          async function api(payload) {
+            const res = await fetch(BASE + "/api/public-routes/engine", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ...payload, secret: SECRET }),
+            });
+            if (!res.ok) throw new Error("engine api " + res.status);
+            return res.json();
+          }
+
+          function reached(a, price, price0) {
+            if (a.kind === "range") {
+              const lo = Math.min(a.lower, a.upper);
+              const hi = Math.max(a.lower, a.upper);
+              return price >= lo && price <= hi;
+            }
+            const tol = Math.max(price * 0.0002, 0.5);
+            if (Math.abs(price - a.level) <= tol) return true;
+            if (price0 != null) {
+              const lo = Math.min(price, price0);
+              const hi = Math.max(price, price0);
+              return a.level >= lo && a.level <= hi;
+            }
+            return false;
+          }
+
+          async function sync() {
+            try {
+              const data = await api({ action: "sync", connected, price: last, prev_price: prev });
+              alerts = Array.isArray(data.alerts) ? data.alerts : [];
+            } catch (e) {
+              log("sync failed:", e.message);
+            }
+          }
+
+          async function onTick(quote) {
+            prev = last;
+            last = quote;
+            lastTickAt = Date.now();
+            for (const a of alerts) {
+              if (a.state !== "armed") continue;
+              if (!reached(a, last, prev)) continue;
+              try {
+                const r = await api({ action: "trigger", alert_id: a.id, price: last, prev_price: prev });
+                a.state = "triggered";
+                log("alert " + a.id + " sent=" + r.sent);
+              } catch (e) {
+                log("trigger failed:", e.message);
+              }
+            }
+          }
+
+          function connect() {
+            ws = new WebSocket(DERIV_URL);
+            ws.onopen = () => {
+              connected = true;
+              backoff = 1000;
+              log("deriv connected");
+              ws.send(JSON.stringify({ ticks: SYMBOL, subscribe: 1 }));
+            };
+            ws.onmessage = (event) => {
+              let msg;
+              try {
+                msg = JSON.parse(event.data);
+              } catch {
+                return;
+              }
+              if (msg.msg_type === "tick" && msg.tick) onTick(Number(msg.tick.quote));
+            };
+            ws.onclose = () => {
+              connected = false;
+              log("deriv closed, retry in " + backoff + "ms");
+              setTimeout(connect, backoff);
+              backoff = Math.min(backoff * 2, 30000);
+            };
+            ws.onerror = () => {
+              try {
+                ws.close();
+              } catch {}
+            };
+          }
+
+          setInterval(() => {
+            if (!ws || ws.readyState !== 1) return;
+            if (Date.now() - lastTickAt > 60000) {
+              log("feed silent, reconnecting");
+              try {
+                ws.close();
+              } catch {}
+              return;
+            }
+            try {
+              ws.send(JSON.stringify({ ping: 1 }));
+            } catch {}
+          }, 30000);
+
+          function stop() {
+            log("run window finished");
+            try {
+              if (ws) ws.close();
+            } catch {}
+            process.exit(0);
+          }
+
+          log("engine starting against " + BASE);
+          sync();
+          setInterval(sync, SYNC_MS);
+          connect();
+          setTimeout(stop, RUN_MS);
+          ENGINE
+      - name: Watch the market
+        env:
+          BASE44_APP_URL: ${{ secrets.BASE44_APP_URL }}
+          ENGINE_SECRET: ${{ secrets.ENGINE_SECRET }}
+          RUN_MS: "540000"
+        run: node engine.mjs
 
